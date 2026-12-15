@@ -243,6 +243,75 @@
         </dependency>
 
         <!--
+            Micrometer Tracing：W3C Trace Context 传播的底层实现。
+            TraceContextGlobalFilter 注入 Tracer 和 Propagator，二者由本依赖
+            与桥接实现共同提供。缺少桥接时启动报“No qualifying bean of type Tracer”。
+            Bridge 选 Brave 或 Otel 均可，接口不变。
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-brave</artifactId>
+        </dependency>
+
+        <!--
+            Bean Validation：GatewayAuthProperties 的 @Validated / @NotBlank 依赖。
+            Spring Boot 2.3 起 Validation 不再包含在 web starter 中，必须显式声明。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <!--
+            限流基础设施：Reactive Redis（RequestRateLimiter 的底层依赖）
+            Rate-limiting infrastructure: Reactive Redis (the backing store for RequestRateLimiter)
+
+            Spring Cloud Gateway 内置的 RequestRateLimiter 网关过滤器基于 Redis 令牌桶实现，
+            其 RedisRateLimiter 必须使用响应式 Redis 客户端；缺少本依赖时，
+            RequestRateLimiterGatewayFilterFactory 不会被自动注册，路由配置中引用
+            name: RequestRateLimiter 会在启动阶段抛出
+            "Unable to find GatewayFilterFactory with name RequestRateLimiter"。
+
+            Spring Cloud Gateway's built-in RequestRateLimiter gateway filter is backed by a
+            Redis token bucket; its RedisRateLimiter requires a reactive Redis client. Without
+            this dependency, RequestRateLimiterGatewayFilterFactory is not auto-registered and
+            routes referencing `name: RequestRateLimiter` fail at startup with
+            "Unable to find GatewayFilterFactory with name RequestRateLimiter".
+
+            必须使用 -reactive 版本：阻塞式的 spring-boot-starter-data-redis 在 WebFlux
+            上下文中不会被 RedisRateLimiter 识别，过滤器工厂仍然不会注册。
+            Must use the -reactive variant: the blocking spring-boot-starter-data-redis is not
+            recognized by RedisRateLimiter in a WebFlux context, and the filter factory still
+            won't be registered.
+
+            compile：RequestRateLimiter 过滤器工厂的自动配置条件依赖它
+            compile: auto-configuration of RequestRateLimiterGatewayFilterFactory depends on it
+
+            说明：本依赖与下方"网关不引入 realm-stability-spring-boot-starter"的决策一致——
+            网关的限流通过 RequestRateLimiter + Reactive Redis 实现，不复用 realm-stability
+            基于 Servlet Filter 的限流拦截器。
+            Note: this dependency is consistent with the decision below not to bring in
+            realm-stability-spring-boot-starter — gateway rate limiting is implemented via
+            RequestRateLimiter + Reactive Redis, not realm-stability's Servlet-Filter-based
+            interceptors.
+
+            连接参数（spring.data.redis.*）由 application*.yml 提供，不在本 POM 中声明。
+            Redis 连接参数按 Profile 外部化，缺失时启动不阻断，但命中限流路由的请求会失败。
+            Connection parameters (spring.data.redis.*) are supplied by application*.yml and
+            not declared in this POM. Redis connection parameters are externalized per profile;
+            missing parameters do not block startup, but requests hitting rate-limited routes
+            will fail at runtime.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+        </dependency>
+
+        <!--
             网关不引入 realm-web-spring-boot-starter：
             The gateway does not bring in realm-web-spring-boot-starter:
             realm-web 基于 spring-boot-starter-web（Servlet 栈），与网关的 WebFlux 栈冲突；

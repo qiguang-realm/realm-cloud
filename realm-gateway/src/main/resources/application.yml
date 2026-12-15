@@ -1,240 +1,486 @@
 # ============================================================
-# Gateway Server｜Spring Cloud Gateway
-# 规范基线：CNCF Gateway API + REST + OpenAPI3
-# 配套服务内部包结构：adapter/inbound/web/admin | app | external | internal | job
+# realm-gateway｜Spring Cloud Gateway
+# 规范基线：CNCF Gateway API + REST + OpenAPI3 + Google AIP
+# 路由判定源：Path = 权威路由源
+# 版本策略：AIP-185，资源版本放在域名之后：/{domain}/v1/{plane}/**
+# Realm-Inbound-Kind：网关注入的流量染色头，仅用于可观测、审计，不参与路由分发
 # 请求头契约：
-#   X-Realm-Inbound-Kind = admin      -> B端管理后台
-#   X-Realm-Inbound-Kind = app        -> C端App/小程序
-#   X-Realm-Inbound-Kind = external   -> 第三方开放平台
-#   X-Realm-Inbound-Kind = internal   -> 微服务之间内部调用
-#   X-Realm-Inbound-Kind = job        -> 定时任务（不走网关）
-#
+#   Realm-Inbound-Kind = admin      -> B端管理后台访问平面
+#   Realm-Inbound-Kind = app        -> C端App/小程序访问平面
+#   Realm-Inbound-Kind = external   -> 第三方开放平台访问平面
+#   Realm-Inbound-Kind = internal   -> 微服务之间内部调用（不走公网网关）
+#   Realm-Inbound-Kind = job        -> 定时任务（不走网关）
 # 路由ID规约：{resource-slug}-{inbound-kind}
-# 例如：identity-admin, identity-app, identity-external, identity-internal
+#
+# 安全基线（本次修订）：
+#   - trusted-proxies：仅信任已知代理网段的 X-Forwarded-* / Forwarded 头
+#     （Spring Cloud 2025.0 起 X-Forwarded-* 默认禁用，必须显式声明）
+#   - Knife4j：本地/开发 Profile 开启，生产 Profile 关闭（见 application-prod.yml）
+#   - Actuator：仅暴露 health / info，显式排除 gateway 端点
+#     （CVE-2025-41243：gateway 端点未授权可篡改路由与安全配置）
+#   - CORS：网关层白名单收敛，下游服务不再各自配置 CORS
+#   - 限流：敏感路由配置 RequestRateLimiter（Redis 令牌桶）
+#   - 请求体限制：业务上限由 RequestSize 过滤器显式控制（返回 413），
+#     max-in-memory-size 仅作为编解码兜底
+#   - 移除 allow-circular-references 与硬编码 profiles.active
+#   - realm.gateway.auth：JWT 验证参数（issuer-uri / audiences / jwk-set-uri）
+#     由 GatewayAuthProperties 以 @Validated 在启动期强制校验
 # ============================================================
-
-# ============================================================
-# Spring Boot 应用核心配置（gateway-server）
-# ============================================================
-
 spring:
   # ---- 应用基础 ----
   application:
-    name: gateway-server
+    name: realm-gateway
 
-  profiles:
-    active: local # 环境：local / dev / test / prod
+  # 不设置 spring.profiles.active。
+  # 由部署环境通过 SPRING_PROFILES_ACTIVE 或 --spring.profiles.active 指定。
+  # 缺失 Profile 时启动失败，而不是静默降级到 local。
 
-  # ---- HTTP 编解码 ----
+  # ---- HTTP 编解码（仅作安全兜底） ----
   http:
     codecs:
-      max-in-memory-size: 10MB # 内存缓冲区上限
+      max-in-memory-size: 10MB # 编解码内存缓冲上限；业务请求体上限见 RequestSize
 
   # ---- Jackson 序列化 ----
   jackson:
     serialization:
-      write-dates-as-timestamps: true # LocalDateTime 用时间戳
-      write-date-timestamps-as-nanoseconds: false # 禁用纳秒时间戳
-      write-durations-as-timestamps: true # Duration 用时间戳
-      fail-on-empty-beans: false # 允许序列化无属性 Bean
+      write-dates-as-timestamps: true
+      write-date-timestamps-as-nanoseconds: false
+      write-durations-as-timestamps: true
+      fail-on-empty-beans: false
 
-  main:
-    allow-circular-references: true # 三层架构需要
+  # 移除 spring.main.allow-circular-references=true：
+  # 循环依赖应通过重构解决，不应由配置开关掩盖。
+
+  # ---- 生命周期 ----
+  lifecycle:
+    # 优雅停机：网关作为流量入口，滚动发布时先停止接受新请求，
+    # 等待进行中的请求完成后再关闭进程。与 K8s 的
+    # terminationGracePeriodSeconds 配合使用。
+    timeout-per-shutdown-phase: 20s
+
+  # ---- Reactor 上下文传播 ----
+  # TraceContextGlobalFilter 依赖 Micrometer Tracing 把 trace context
+  # 放入 Reactor Context。Spring Boot 3.x 引入 tracing starter 时通常
+  # 会自动启用，此处显式声明避免版本差异导致的静默失效。
+  reactor:
+    context-propagation: auto
 
   # ---- 配置导入 ----
   config:
     import:
-      - optional:classpath:application-${spring.profiles.active}.yml # 本地配置
-      - optional:nacos:${spring.application.name}-${spring.profiles.active}.yml # Nacos 配置
+      - optional:classpath:application-${spring.profiles.active}.yml
+      - optional:nacos:${spring.application.name}-${spring.profiles.active}.yml
 
-  # ---- Spring Cloud Gateway ----
+  # ---- Redis（RequestRateLimiter 的底层连接参数） ----
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+
+  # ---- Spring Cloud Gateway（2025.0 新前缀：server.webflux.*） ----
   cloud:
     gateway:
       server:
         webflux:
+          # ============================================================
+          # 安全基线：仅信任已知代理的 X-Forwarded-* / Forwarded 头
+          # Spring Cloud 2025.0 起这些头默认禁用；不声明则网关
+          # 不会转发来自任何代理的 X-Forwarded-*（fail-closed）。
+          # 请按实际部署环境修改正则（Java Regular Expression）。
+          # 示例：仅信任 10.0.0.0/8 与 192.168.0.0/16
+          # ============================================================
+          trusted-proxies: "10\\.0\\.0\\.0/8|192\\.168\\.0\\.0/16"
+
+          httpclient:
+            connect-timeout: 5000
+            response-timeout: 30s
+
+          # ============================================================
+          # CORS：网关层收敛为白名单，下游服务删除各自的 CORS 配置。
+          # allow-credentials: true 时必须使用 allowed-origin-patterns，
+          # 不得使用 allowedOrigins: "*"。
+          # ============================================================
+          globalcors:
+            cors-configurations:
+              '[/**]':
+                allowed-origin-patterns: "https://admin.example.com,https://app.example.com"
+                allowed-methods: GET,POST,PUT,DELETE,OPTIONS
+                allowed-headers: "*"
+                allow-credentials: true
+                max-age: 3600
+
+          # ============================================================
+          # 路由
+          #
+          # 模块化单体阶段：所有业务模块运行在 realm-server 进程内，
+          # Nacos 中注册的服务名是 realm-server。因此 uri 统一为
+          # lb://realm-server，由 realm-server 内部按 Path 分发到各模块。
+          #
+          # 当一个业务模块满足 ARCHITECTURE.md 2.3 节的提取阈值并部署为
+          # 独立 -server 应用后，再把对应路由的 uri 改为
+          # lb://<module>-server。
+          # ============================================================
           routes:
-            # ========== realm-workforce-identity-server 身份域【核心服务】 ==========
-            # 身份域 - Admin 管理后台视图：/identity/admin/**
+            # ========== realm-workforce-identity 身份域 ==========
             - id: workforce-identity-admin
-              uri: lb://realm-workforce-identity-server
+              uri: lb://realm-server
               predicates:
-                - Path=/identity/admin/**
+                - Path=/identity/v1/admin/**
               filters:
-                # 文档路径重写：网关侧 /identity/admin/v3/api-docs → 后端 /v3/api-docs
-                - RewritePath=/identity/admin/v3/api-docs, /v3/api-docs
-            # 身份域 - App C端视图：/identity/app/**
+                - RewritePath=/identity/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
+                # 身份域登录接口限流（按客户端 IP，防凭证填充）
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@remoteAddrKeyResolver}"
+                    redis-rate-limiter.replenishRate: 5
+                    redis-rate-limiter.burstCapacity: 10
+
             - id: workforce-identity-app
-              uri: lb://realm-workforce-identity-server
+              uri: lb://realm-server
               predicates:
-                - Path=/identity/app/**
+                - Path=/identity/v1/app/**
               filters:
-                - RewritePath=/identity/app/v3/api-docs, /v3/api-docs
-            # 身份域 - External 开放平台第三方视图：/identity/external/**
+                - RewritePath=/identity/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@remoteAddrKeyResolver}"
+                    redis-rate-limiter.replenishRate: 5
+                    redis-rate-limiter.burstCapacity: 10
+
             - id: workforce-identity-external
-              uri: lb://realm-workforce-identity-server
+              uri: lb://realm-server
               predicates:
-                - Path=/identity/external/**
+                - Path=/identity/v1/external/**
               filters:
-                - RewritePath=/identity/external/v3/api-docs, /v3/api-docs
-            # 【可选】身份域 internal 跨服务内部调用；建议：内网隔离，不暴露公网网关
-            # - id: workforce-identity-internal
-            #   uri: lb://realm-workforce-identity-server
-            #   predicates:
-            #     - Path=/identity/internal/**
-            #   filters:
-            #     - RewritePath=/identity/internal/v3/api-docs, /v3/api-docs
+                - RewritePath=/identity/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
 
-            # ---------- system-server ----------
-            - id: system-admin-api
-              uri: lb://system-server
+            # ========== realm-customer 客户域 ==========
+            - id: customer-admin
+              uri: lb://realm-server
               predicates:
-                - Path=/system/admin/**
+                - Path=/customer/v1/admin/**
               filters:
-                - RewritePath=/system/admin/v3/api-docs, /v3/api-docs
-            - id: system-app-api
-              uri: lb://system-server
-              predicates:
-                - Path=/system/app/**
-              filters:
-                - RewritePath=/system/app/v3/api-docs, /v3/api-docs
+                - RewritePath=/customer/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
 
-            # ---------- infra-server ----------
-            - id: infra-admin-api
-              uri: lb://infra-server
+            - id: customer-app
+              uri: lb://realm-server
               predicates:
-                - Path=/infra/admin/**
+                - Path=/customer/v1/app/**
               filters:
-                - RewritePath=/infra/admin/v3/api-docs, /v3/api-docs
-            - id: infra-app-api
-              uri: lb://infra-server
-              predicates:
-                - Path=/infra/app/**
-              filters:
-                - RewritePath=/infra/app/v3/api-docs, /v3/api-docs
-            - id: infra-spring-boot-admin
-              uri: lb://infra-server
-              predicates:
-                - Path=/admin/**
-            - id: infra-websocket
-              uri: lb://infra-server
-              predicates:
-                - Path=/infra/ws/**
+                - RewritePath=/customer/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
 
-            # ---------- member-server ----------
-            - id: member-admin-api
-              uri: lb://member-server
+            - id: customer-external
+              uri: lb://realm-server
               predicates:
-                - Path=/member/admin/**
+                - Path=/customer/v1/external/**
               filters:
-                - RewritePath=/member/admin/v3/api-docs, /v3/api-docs
-            - id: member-app-api
-              uri: lb://member-server
-              predicates:
-                - Path=/member/app/**
-              filters:
-                - RewritePath=/member/app/v3/api-docs, /v3/api-docs
+                - RewritePath=/customer/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@apiKeyKeyResolver}"
+                    redis-rate-limiter.replenishRate: 20
+                    redis-rate-limiter.burstCapacity: 40
 
-            # ---------- report-server ----------
-            - id: report-admin-api
-              uri: lb://report-server
+            # ========== realm-payment 支付域 ==========
+            - id: payment-admin
+              uri: lb://realm-server
               predicates:
-                - Path=/report/admin/**
+                - Path=/payment/v1/admin/**
               filters:
-                - RewritePath=/report/admin/v3/api-docs, /v3/api-docs
-            - id: report-jimu
-              uri: lb://report-server
-              predicates:
-                - Path=/jmreport/**, /drag/**, /jimubi/**
+                - RewritePath=/payment/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
 
-            # ---------- pay-server ----------
-            - id: pay-admin-api
-              uri: lb://pay-server
+            - id: payment-app
+              uri: lb://realm-server
               predicates:
-                - Path=/pay/admin/**
+                - Path=/payment/v1/app/**
               filters:
-                - RewritePath=/pay/admin/v3/api-docs, /v3/api-docs
-            - id: pay-app-api
-              uri: lb://pay-server
-              predicates:
-                - Path=/pay/app/**
-              filters:
-                - RewritePath=/pay/app/v3/api-docs, /v3/api-docs
+                - RewritePath=/payment/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
+                # 支付下单/确认按用户维度限流
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@userKeyResolver}"
+                    redis-rate-limiter.replenishRate: 10
+                    redis-rate-limiter.burstCapacity: 20
 
-            # ---------- ai-server ----------
-            - id: ai-admin-api
-              uri: lb://ai-server
+            - id: payment-external
+              uri: lb://realm-server
               predicates:
-                - Path=/ai/admin/**
+                - Path=/payment/v1/external/**
               filters:
-                - RewritePath=/ai/admin/v3/api-docs, /v3/api-docs
-            - id: ai-mcp-server
-              uri: lb://ai-server
-              predicates:
-                - Path=/sse, /mcp/message
+                - RewritePath=/payment/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@apiKeyKeyResolver}"
+                    redis-rate-limiter.replenishRate: 20
+                    redis-rate-limiter.burstCapacity: 40
 
-          # 转发头
-          x-forwarded:
-            prefix-enabled: false
-          # 默认过滤器
+            # ========== realm-intelligence 智能域 ==========
+            - id: intelligence-admin
+              uri: lb://realm-server
+              predicates:
+                - Path=/intelligence/v1/admin/**
+              filters:
+                - RewritePath=/intelligence/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
+
+            - id: intelligence-app
+              uri: lb://realm-server
+              predicates:
+                - Path=/intelligence/v1/app/**
+              filters:
+                - RewritePath=/intelligence/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
+
+            - id: intelligence-external
+              uri: lb://realm-server
+              predicates:
+                - Path=/intelligence/v1/external/**
+              filters:
+                - RewritePath=/intelligence/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
+                # AI 推理接口按 API Key 严格限流
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@apiKeyKeyResolver}"
+                    redis-rate-limiter.replenishRate: 5
+                    redis-rate-limiter.burstCapacity: 10
+
+            # ========== realm-platform 平台支撑子域 ==========
+            - id: platform-admin
+              uri: lb://realm-server
+              predicates:
+                - Path=/platform/v1/admin/**
+              filters:
+                - RewritePath=/platform/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
+
+            - id: platform-app
+              uri: lb://realm-server
+              predicates:
+                - Path=/platform/v1/app/**
+              filters:
+                - RewritePath=/platform/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
+
+            - id: platform-external
+              uri: lb://realm-server
+              predicates:
+                - Path=/platform/v1/external/**
+              filters:
+                - RewritePath=/platform/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
+
+            # ========== realm-analytics 分析支撑子域 ==========
+            - id: analytics-admin
+              uri: lb://realm-server
+              predicates:
+                - Path=/analytics/v1/admin/**
+              filters:
+                - RewritePath=/analytics/v1/admin/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,admin
+
+            - id: analytics-app
+              uri: lb://realm-server
+              predicates:
+                - Path=/analytics/v1/app/**
+              filters:
+                - RewritePath=/analytics/v1/app/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,app
+
+            - id: analytics-external
+              uri: lb://realm-server
+              predicates:
+                - Path=/analytics/v1/external/**
+              filters:
+                - RewritePath=/analytics/v1/external/v3/api-docs, /v3/api-docs
+                - AddRequestHeader=Realm-Inbound-Kind,external
+
+            # ========== 兜底路由：统一结构化 404 ==========
+            # 不在 YAML 中配置。RewriteResponseBody 在 Spring Cloud Gateway
+            # 中不存在，ModifyResponseBody 只能通过 Java DSL 配置。
+            # 兜底 404 由 GlobalErrorWebExceptionHandler（exception 包）统一处理。
+
+          # ============================================================
+          # 默认过滤器（全局，所有路由优先执行）
+          # ============================================================
           default-filters:
+            # 1. 清除客户端自行上传的染色头，防止篡改（安全红线）
+            - RemoveRequestHeader=Realm-Inbound-Kind
+            # 2. 清除可能由外部代理错误注入的前缀，防止下游 URL 解析异常
+            - RemoveRequestHeader=X-Forwarded-Prefix
+            # 3. 去重 CORS 头，防止浏览器安全策略报错
             - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
+            # 4. 请求体业务上限显式化：超限返回 413，而非编解码异常
+            #    按实际业务调整 maxSize（字节）。此处 10MB 与 http.codecs 对齐。
+            - name: RequestSize
+              args:
+                maxSize: 10485760
 
+# ============================================================
+# 服务端口与优雅停机
+# ============================================================
 server:
   port: 48080
+  shutdown: graceful
 
+# ============================================================
+# 日志
+# ============================================================
 logging:
   file:
     name: ${user.home}/logs/${spring.application.name}.log
 
-# ===== 接口文档聚合（Knife4j Gateway） =====
+# ============================================================
+# Actuator：最小暴露面 + 显式排除 gateway 端点
+# CVE-2025-41243：management.endpoints.web.exposure.include
+# 包含 gateway 且 Actuator 未授权时，攻击者可篡改路由与 SpEL 属性。
+# 此处仅暴露 health / info，并对 /actuator/** 做认证保护
+# （认证逻辑在 GatewaySecurityConfig 中实现）。
+# ============================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when-authorized
+      # K8s readiness/liveness 探针端点
+      probes:
+        enabled: true
+
+# ============================================================
+# Knife4j 网关聚合
+# 本地/开发 Profile 通过 application-local.yml /
+# application-dev.yml 开启；生产 Profile 在
+# application-prod.yml 中显式设置 enabled: false。
+# 此处不硬编码 enabled: true，避免生产泄漏 API 地图。
+#
+# 模块化单体阶段：service-name 统一为 realm-server，
+# 因为 Nacos 中注册的是 realm-server，不是各模块名。
+# url 保持不变，realm-server 内部按 Path 路由到对应模块的 /v3/api-docs。
+# ============================================================
 knife4j:
   gateway:
-    enabled: true
+    enabled: false   # 默认关闭；由 local/dev Profile 覆盖为 true
     routes:
-      # ==== 身份域文档聚合（admin/app/external 分开，文档隔离，推荐）====
-      - name: 身份域-管理后台
-        service-name: realm-workforce-identity-server
-        url: /identity/admin/v3/api-docs
-      - name: 身份域-C端App
-        service-name: realm-workforce-identity-server
-        url: /identity/app/v3/api-docs
-      - name: 身份域-开放平台External
-        service-name: realm-workforce-identity-server
-        url: /identity/external/v3/api-docs
+      # ==== 身份域 ====
+      - name: 身份域-v1-管理后台
+        service-name: realm-server
+        url: /identity/v1/admin/v3/api-docs
+      - name: 身份域-v1-C端App
+        service-name: realm-server
+        url: /identity/v1/app/v3/api-docs
+      - name: 身份域-v1-开放平台External
+        service-name: realm-server
+        url: /identity/v1/external/v3/api-docs
+      # ==== 客户域 ====
+      - name: 客户域-v1-管理后台
+        service-name: realm-server
+        url: /customer/v1/admin/v3/api-docs
+      - name: 客户域-v1-C端App
+        service-name: realm-server
+        url: /customer/v1/app/v3/api-docs
+      - name: 客户域-v1-开放平台External
+        service-name: realm-server
+        url: /customer/v1/external/v3/api-docs
+      # ==== 支付域 ====
+      - name: 支付域-v1-管理后台
+        service-name: realm-server
+        url: /payment/v1/admin/v3/api-docs
+      - name: 支付域-v1-C端App
+        service-name: realm-server
+        url: /payment/v1/app/v3/api-docs
+      - name: 支付域-v1-开放平台External
+        service-name: realm-server
+        url: /payment/v1/external/v3/api-docs
+      # ==== 智能域 ====
+      - name: 智能域-v1-管理后台
+        service-name: realm-server
+        url: /intelligence/v1/admin/v3/api-docs
+      - name: 智能域-v1-C端App
+        service-name: realm-server
+        url: /intelligence/v1/app/v3/api-docs
+      - name: 智能域-v1-开放平台External
+        service-name: realm-server
+        url: /intelligence/v1/external/v3/api-docs
+      # ==== 平台支撑子域 ====
+      - name: 平台域-v1-管理后台
+        service-name: realm-server
+        url: /platform/v1/admin/v3/api-docs
+      - name: 平台域-v1-C端App
+        service-name: realm-server
+        url: /platform/v1/app/v3/api-docs
+      - name: 平台域-v1-开放平台External
+        service-name: realm-server
+        url: /platform/v1/external/v3/api-docs
+      # ==== 分析支撑子域 ====
+      - name: 分析域-v1-管理后台
+        service-name: realm-server
+        url: /analytics/v1/admin/v3/api-docs
+      - name: 分析域-v1-C端App
+        service-name: realm-server
+        url: /analytics/v1/app/v3/api-docs
+      - name: 分析域-v1-开放平台External
+        service-name: realm-server
+        url: /analytics/v1/external/v3/api-docs
 
-      # 服务同步更新url
-      - name: system-server-管理后台
-        service-name: system-server
-        url: /system/admin/v3/api-docs
-      - name: system-server-C端App
-        service-name: system-server
-        url: /system/app/v3/api-docs
-      - name: infra-server-管理后台
-        service-name: infra-server
-        url: /infra/admin/v3/api-docs
-      - name: infra-server-C端App
-        service-name: infra-server
-        url: /infra/app/v3/api-docs
-      - name: member-server-管理后台
-        service-name: member-server
-        url: /member/admin/v3/api-docs
-      - name: member-server-C端App
-        service-name: member-server
-        url: /member/app/v3/api-docs
-      - name: report-server-管理后台
-        service-name: report-server
-        url: /report/admin/v3/api-docs
-      - name: pay-server-管理后台
-        service-name: pay-server
-        url: /pay/admin/v3/api-docs
-      - name: pay-server-C端App
-        service-name: pay-server
-        url: /pay/app/v3/api-docs
-      - name: ai-server-管理后台
-        service-name: ai-server
-        url: /ai/admin/v3/api-docs
-
+# ============================================================
+# Realm 网关自定义配置
+#
+# auth.jwt：JWT 验证参数，由 GatewayAuthProperties 以 @Validated 在启动期
+#           强制校验，缺失 issuer-uri / audiences / jwk-set-uri 会导致启动失败。
+#   - issuer-uri：授权服务器 issuer 标识，Spring Security 据此验证 iss 声明，
+#                 **不验证 aud**；audiences 必须显式提供，否则为其他服务签发的
+#                 令牌会被本网关接受（confused-deputy / 令牌替换攻击）。
+#   - audiences：本网关接受的受众列表，至少一项；生产环境应包含 realm-gateway。
+#   - jwk-set-uri：JWKS 公钥集合地址，直接指定使网关启动不依赖授权服务器的
+#                  discovery 端点可用性；issuer-uri 仍保留以确保 iss 继续被验证。
+#
+#   ⚠️ 以下示例地址 idp.realm-cloud.example.com 为占位域名，不可直接用于本地或
+#      生产。请按实际部署环境替换：
+#      - local：可指向本地 mock IdP，或使用 application-local.yml 覆盖为
+#               http://localhost:8080/realms/realm
+#      - dev / prod：必须使用 https:// 开头的真实 IdP 地址，明文 HTTP 会让
+#                    主动攻击者有机会篡改 discovery 元数据或公钥
+#
+# auth.whitelist：无需 JWT 认证即可访问的路径白名单。
+#   - 默认只包含 /actuator/health 与 /actuator/info，这是网关自身的最小暴露面。
+#   - 不得将业务公开接口（登录、注册、匿名 API）放入此列表；业务公开接口
+#     应通过 Spring Security 的 permitAll 规则放行，以保留 CSRF / CORS 等
+#     安全过滤器的处理能力。
+#   - 禁止使用 /** 或 /api/v1/* 这类宽泛前缀通配，避免意外放行未预期路径。
+#
+# problem.base-uri：ProblemDetail 的 type URI 前缀。
+#   留空时 type 使用相对路径（如 /problems/authentication-required），
+#   RFC 9457 §3.1 允许相对 URI 引用。生产环境建议设置为
+#   https://api.realm-cloud.example.com，使 type 成为可解引用的绝对 URI。
+# ============================================================
 realm:
   info:
     version: 1.0.0
 
+  gateway:
+    problem:
+      base-uri: ""
+    auth:
+      jwt:
+        # 占位值；请按实际 IdP 替换。local Profile 可通过
+        # application-local.yml 覆盖为本地 mock IdP 地址。
+        issuer-uri: https://idp.realm-cloud.example.com/realms/realm
+        audiences:
+          - realm-gateway
+        jwk-set-uri: https://idp.realm-cloud.example.com/realms/realm/protocol/openid-connect/certs
+      whitelist:
+        - /actuator/health
+        - /actuator/info

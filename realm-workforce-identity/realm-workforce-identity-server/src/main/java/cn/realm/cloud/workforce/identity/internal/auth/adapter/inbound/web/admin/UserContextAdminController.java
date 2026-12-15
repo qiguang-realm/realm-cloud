@@ -15,6 +15,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -80,6 +81,7 @@ public class UserContextAdminController {
      */
     @Operation(summary = "获取登录用户上下文", description = "包含用户信息、权限标识、动态菜单树，用于前端渲染控制台")
     @GetMapping("/user-context")
+    @PreAuthorize("isAuthenticated()")
     public UserContextResponse getUserContext() {
         // 使用新的安全上下文工具获取用户主体
         UserPrincipal principal = PrincipalUtils.getUserPrincipal();

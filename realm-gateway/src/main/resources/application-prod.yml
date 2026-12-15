@@ -1,0 +1,122 @@
+# ============================================================
+# realm-gateway｜生产环境 Profile
+#
+# 与主 application.yml 的差异：
+#   1. Knife4j 关闭（API 文档不暴露在生产边缘）
+#   2. trusted-proxies 收敛为实际生产代理网段
+#   3. Actuator gateway 端点显式禁用（纵深防御，CVE-2025-41243）
+#   4. Redis 生产连接参数（超时、连接池、Lettuce 共享连接）
+#   5. 日志级别上调，减少网关高频路径的 I/O 开销
+#   6. CORS 白名单收敛为生产前端域名
+#
+# 启用方式：SPRING_PROFILES_ACTIVE=prod
+# 主 application.yml 不硬编码 profiles.active，缺失 Profile 时启动失败。
+# ============================================================
+
+spring:
+  # ---- Knife4j 网关聚合：生产关闭 ----
+  # 主配置已默认 false；此处显式声明，防止未来误改主配置后生产泄漏。
+  # 若生产仍需文档，改为 true 并通过 GatewaySecurityConfig 限制
+  # /doc.html 与 /v3/api-docs/** 为管理角色或内网可访问。
+  # （Knife4j 官方文档明确要求生产环境 knife4j.gateway.enabled: false）
+
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # ============================================================
+          # trusted-proxies：生产代理网段白名单
+          #
+          # CVE-2025-41235 修复后，X-Forwarded-* / Forwarded 头
+          # 默认禁用。必须显式设置该正则，网关才会转发来自匹配
+          # remoteAddress 的代理的转发头。
+          #
+          # 请替换为实际生产环境中的 Nginx / Ingress / LB 网段。
+          # 多网段用 | 分隔，点号需转义为 \\.
+          # 示例覆盖：10.0.0.0/8 与 172.16.0.0/12
+          # ============================================================
+          trusted-proxies: "10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(1[6-9]|2\\d|3[0-1])\\.\\d{1,3}\\.\\d{1,3}"
+
+          # ============================================================
+          # CORS：生产前端域名白名单
+          # allow-credentials: true 时不得使用 allowedOrigins: "*"
+          # 必须使用 allowed-origin-patterns 显式列出域名。
+          # ============================================================
+          globalcors:
+            cors-configurations:
+              '[/**]':
+                allowed-origin-patterns: "https://admin.realm-cloud.example.com,https://app.realm-cloud.example.com"
+                allowed-methods: GET,POST,PUT,DELETE,OPTIONS
+                allowed-headers: "*"
+                allow-credentials: true
+                max-age: 3600
+
+  # ============================================================
+  # Redis：RequestRateLimiter 的生产连接参数
+  #
+  # Spring Boot 3.x 前缀为 spring.data.redis.*
+  # Lettuce 命令超时默认 60s，一次 Redis 网络抖动会让网关
+  # 事件循环线程挂起一分钟，必须显式缩短。
+  #
+  # 若生产使用 Redis Cluster / Sentinel，将 host/port 替换为
+  # cluster.nodes 或 sentinel.master / sentinel.nodes。
+  # ============================================================
+  data:
+    redis:
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD}
+      database: ${REDIS_DATABASE:0}
+      timeout: 2s                          # 命令超时，建议 1–2s
+      connect-timeout: 2s                   # 连接超时
+      lettuce:
+        pool:
+          max-active: 16                    # 网关并发路由数有限，16 足够
+          max-idle: 8
+          min-idle: 2
+          max-wait: 1s
+        shutdown-timeout: 100ms
+
+# ============================================================
+# Actuator：生产最小暴露面 + gateway 端点显式禁用
+#
+# 主配置已 exclude gateway，此处双重声明：
+#   - endpoint.gateway.enabled: false  → 端点根本不注册
+#   - endpoints.web.exposure.include   → 仅 health,info
+#
+# CVE-2025-41243 / CVE-2022-22947 的触发前提是 gateway 端点
+# 启用、暴露且未受保护。生产环境不应保留该端点的任何可达路径。
+# ============================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    gateway:
+      enabled: false                        # 生产环境彻底禁用
+    health:
+      show-details: never                   # 生产不暴露 health 明细
+  health:
+    redis:
+      enabled: true                         # 保留 Redis 健康检查，用于 readiness
+
+# ============================================================
+# Knife4j：生产关闭
+# ============================================================
+knife4j:
+  gateway:
+    enabled: false
+
+# ============================================================
+# 日志：网关高频路径降为 WARN，仅保留错误与安全事件
+# ============================================================
+logging:
+  level:
+    root: WARN
+    cn.realm.cloud.gateway: INFO
+    org.springframework.cloud.gateway: WARN
+    org.springframework.data.redis: WARN
+    reactor.netty: WARN
+  file:
+    name: /var/log/realm-gateway/realm-gateway.log

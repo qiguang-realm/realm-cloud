@@ -216,9 +216,17 @@ C 端
 
 B 端
 
--- 在国际标准中，“电话号码”作为一个独立的数据概念，其正式名称几乎都是 “Phone Number”，
+-- 网络货运（承运模式，平台承担承运人责任） Network Freight  数字货运经纪 Digital Freight Brokerage（DFB）  国内网络货运，平台作为承运责任方，撮合货主与个体卡车运力，平台作为承运人，直接和货主签运输合同，再转包给司机，代表企业：C.H.Robinson（罗宾逊）、Convoy、Uber Freight
+
+-- 网络货运撮合模式（仅信息中介）  Network‑freight matching platform  数字货运交易市场  Digital Freight Marketplace（DFM）  只做车货信息展示，不承担运输法律责任，类似满帮早期撮合模式，平台是中立市场，提供信息、报价、撮合，**平台不做承运人，不承担运输履约责任**；代表产品：DAT Loadboard，DHL Saloodo! 撮合板块。
+
+-- TMS 运输管理系统  Transport Management System  TMS  企业内部管物流，≠网络货运平台
+
 
 -- 网络货运平台与一般TMS/物流系统的核心差异在于监管合规：平台必须作为“无车承运人”承担承运责任，并向省级监测系统上传运单、资金流水、车辆和驾驶员信息，同时满足“四流合一”（合同流、资金流、票据流、轨迹流）的稽核要求。
+
+
+-- 在国际标准中，“电话号码”作为一个独立的数据概念，其正式名称几乎都是 “Phone Number”，
 
 
 -- 在中国的网络货运行业标准体系中，“网络货运”对应的英文表述确实是 network freight。例如，团体标准《智慧物流网络货运系统》的英文名称就是 Intelligent logistics network freight system。交通运输部的国家标准中，也将“网络货运承运经营者”译为 operator of network freight carrier platform。
@@ -237,7 +245,21 @@ SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
 
 
-DROP TABLE IF EXISTS `waybill`;
+-- 在国际标准和领先企业实践中：
+--
+-- Shipment 是更通用的“运输批次/货物集合”的术语，在数据库建模中常作为核心表名（如 shipments）。它更侧重于业务实体。
+--
+-- Waybill 是更精确的单据术语，特指运输合同/收据。在需要区分“运输行为”和“运输单据”时，waybill 更合适。
+--
+-- 领先实践（如Oracle SCM、Microsoft ESG数据模型）经常将两者结合：shipment 是主体，waybill 是其标识/单据。在表名选择上，shipment 作为业务实体表名更普遍（例如 shipments 表），而 waybill 可能作为单据编号字段（waybill_number）或单据表存在。
+--
+-- 🧭 语义分野：Shipment 是“业务实体”，Waybill 是“运输单据”
+
+-- 🏢 数据库命名实践：Shipment 作为表名是主流
+
+
+-- 想深入理解“数据库表通常建模的是业务实体”这一原则，需要结合国际标准和领先企业实践来详细解释。
+
 
 DROP TABLE IF EXISTS `fund_flow`;
 
@@ -247,3 +269,5 @@ DROP TABLE IF EXISTS `vat_invoice`;
 
 
 -- 联合国国际贸易法委员会 (UNCITRAL)：在《汉堡规则》和《鹿特丹规则》等核心公约中，统一使用 “托运人”（Shipper） 和 “承运人”（Carrier） 这两个术语，并对它们的权利、义务和法律定义有详尽规定。
+
+-- 想知道在网络货运平台的后端Java代码中，货主、车主、司机的角色应该如何判断。用户要求参考国际标准以及全球领先企业的公开规范/最佳实践。

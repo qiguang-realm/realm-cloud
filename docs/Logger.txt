@@ -1,6 +1,7 @@
 
 Java 日志规约——全球顶级企业实践与国际标准融合规范
 
+需要一份基于国际标准和全球领先企业公开规范的Java方法日志编写指南。
 ========================================================================================================================
 推荐使用 SLF4J
 
@@ -249,3 +250,26 @@ log.error("创建订单失败|create order failed orderId={} userId={} error={}"
 ========================================================================================================================
 在日志规约中，除了参数校验失败，还有哪些常见场景？
 参数校验失败怎么打日志。
+
+========================================================================================================================
+public PaymentResult processPayment(String orderId, PaymentRequest request) {
+    // traceId/spanId 由 MDC 自动注入，不在方法内手动操作
+    logger.debug("processPayment started, orderId={}", orderId);
+
+    try {
+        PaymentResult result = paymentGateway.charge(request);
+        // INFO 用于有业务意义的状态跃迁；参数化避免拼接
+        logger.info("Payment processed, orderId={}, status={}, amount={}",
+                orderId, result.getStatus(), result.getMaskedAmount());
+        return result;
+    } catch (PaymentDeclinedException e) {
+        // 预期内的业务拒绝：WARN，携带异常但不伪造 ERROR
+        logger.warn("Payment declined, orderId={}, reason={}",
+                orderId, e.getDeclineReason(), e);
+        throw e;
+    } catch (Exception e) {
+        // 方法无法履行契约：ERROR，异常对象作为最后一个参数保留 stack trace
+        logger.error("Payment processing failed, orderId={}", orderId, e);
+        throw new PaymentProcessingException("Payment failed for order " + orderId, e);
+    }
+}
